@@ -79,8 +79,9 @@ TouchPad keyboard. It shares no code with either.
 ## Typing on it
 
 - **Orange key**: tap, and the next key types its printed alternate (orange + E = 1). Double tap
-  to lock it on; tap again to let go. **Shift** works the same way, and lights orange while
-  the next letter will be a capital. Hold the orange key to turn **Hold for more** on or off.
+  to lock it on; tap again to let go. **Shift**: tap for one capital, tap again (even when it
+  came on by itself at a sentence's start) to lock it, and once more to let go. It lights orange
+  while the next letter will be a capital. Hold the orange key to turn **Hold for more** on or off.
 - **Sym** opens the digits and the symbols the letters page doesn't have: `[ ] { } < > ^ ~ |`,
   `` \ ` ° £ × ÷ ± ≠ ¡ ``, nothing repeated from the letters but the period. With Hold for more
   on, hold a key for more still: curly quotes on `` ` ``, `« » ≤ ≥` on `<` and `>`,
@@ -230,13 +231,14 @@ the keyboard on screen.
   where the word before all but settles it: `I think ill` becomes `I think I'll`, while
   `was ill`, `of its` and a sentence starting `Well` or `Were` stay as typed. Two words
   whose space was missed, or hit as the C, V, B or N just above it, come apart: `theyare`
-  and `theynare` both become `they are`. Backspace straight after a correction puts back what
+  and `theynare` both become `they are`. A likely slip beats a commoner word (`trest` is
+  `treat`, not `rest`), and the first letter counts most, as on webOS. Backspace straight after a correction puts back what
   you typed, without adding it to your dictionary. A corrected word gets an orange dashed
   underline and the phone buzzes lightly, so you can see what changed; the line stays while
-  the word does, until you leave the field, and moves with the word as the text scrolls or
-  wraps onto new lines. While it's there:
-  - **Tap the word** to switch it back to what you typed; tap again for the correction. The
-    cursor goes back to where you were typing.
+  the word does, until you leave the field, and moves with the field as it or its text
+  scrolls. While it's there:
+  - **Tap the word** to switch it back to what you typed; tap again for the correction, as
+    often as you like. The cursor goes to the start of the next word.
   - **Hold the word** while it shows what you typed (tap it back first), as you would to select
     it, and the keyboard asks to add it to your dictionary; **Yes** keeps it from then on.
     Held while it shows the correction, it's just selected as usual.
@@ -290,9 +292,11 @@ quick swipes over the 400 commonest words (`SwipeBenchTest`).
 The orange underline is drawn the way LunaKeyboard (in
 [Lunacy](https://github.com/webOSArchive/Lunacy)) draws webOS's dotted line: a keyboard can't
 draw inside another app's field, so its transparent window reaches up over the app, and the
-corrected word is made the composing text for a moment so the field says where it is. From
-Android 14 the field is asked again where each underlined word is whenever its text moves
-(`requestTextBoundsInfo`); before that, the lines move as the cursor shows the text has.
+corrected word is made the composing text for a moment so the field says where it is. That
+place is kept in the field's own coordinates, and the line goes wherever the field says those
+are on screen now, through scrolling and moving. Nothing is guessed from the cursor, and the
+words aren't asked for again: both put lines a line off when text wrapped. An edit before an
+underlined word drops its line rather than leave it in the wrong place.
 
 ## Installing
 

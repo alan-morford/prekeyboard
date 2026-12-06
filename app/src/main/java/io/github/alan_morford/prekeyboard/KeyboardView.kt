@@ -217,7 +217,6 @@ class KeyboardView(context: Context, private val host: Host) : View(context) {
     private var shift = Shift.OFF
     /** Shift was set by the field (auto-caps), not by a tap, so the field may take it back. */
     private var autoShift = false
-    private var lastShiftTap = NEVER
     private var alt = Alt.OFF
     private var lastAltTap = NEVER
 
@@ -1270,7 +1269,7 @@ class KeyboardView(context: Context, private val host: Host) : View(context) {
                     else if (barCell(x, y) == i && words[i].isNotEmpty()) {
                         host.onPick(i, capsNow())
                         // Shift for one letter is spent on the word, as a letter would spend it.
-                        if (shift == Shift.ONCE) { shift = Shift.OFF; autoShift = false; lastShiftTap = NEVER }
+                        if (shift == Shift.ONCE) { shift = Shift.OFF; autoShift = false }
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> { handler.removeCallbacks(barHold); barPressed = -1 }
@@ -1411,7 +1410,7 @@ class KeyboardView(context: Context, private val host: Host) : View(context) {
         if (swiping) {
             if (up) {
                 host.onSwipe(swipeX.copyOf(swipeN), swipeY.copyOf(swipeN), capsNow())
-                if (shift == Shift.ONCE) { shift = Shift.OFF; autoShift = false; lastShiftTap = NEVER }
+                if (shift == Shift.ONCE) { shift = Shift.OFF; autoShift = false }
             }
             pressed = null
         } else if (up && !spent) commit()
@@ -1430,16 +1429,16 @@ class KeyboardView(context: Context, private val host: Host) : View(context) {
         if (held) return
         val key = pressed?.key ?: return
         when (key.kind) {
+            // Off, then once, then locked, then off: a tap while shift is on (tapped, or put on
+            // at a sentence's start) locks it. Tapping it off took three taps to get to locked
+            // after a sentence's start, and a pause between two taps did the same.
             Kind.SHIFT -> {
-                val now = SystemClock.uptimeMillis()
-                shift = when {
-                    shift == Shift.LOCK -> Shift.OFF
-                    now - lastShiftTap < DOUBLE_TAP -> Shift.LOCK
-                    shift == Shift.ONCE -> Shift.OFF
-                    else -> Shift.ONCE
+                shift = when (shift) {
+                    Shift.OFF -> Shift.ONCE
+                    Shift.ONCE -> Shift.LOCK
+                    Shift.LOCK -> Shift.OFF
                 }
                 autoShift = false
-                lastShiftTap = if (shift == Shift.OFF) NEVER else now
             }
             // Tap: the next key types its printed alternate. Double tap: locked on. Tap while
             // on: off again. The same rhythm as shift, as on the Pre.
@@ -1465,8 +1464,8 @@ class KeyboardView(context: Context, private val host: Host) : View(context) {
 
     private fun type(s: String, usedAlt: Boolean) {
         send(s)
-        // A one-shot spent is not half of a double tap.
-        if (shift == Shift.ONCE) { shift = Shift.OFF; autoShift = false; lastShiftTap = NEVER }
+        // A one-shot is spent.
+        if (shift == Shift.ONCE) { shift = Shift.OFF; autoShift = false }
         if (usedAlt && alt == Alt.ONCE) { alt = Alt.OFF; lastAltTap = NEVER }
     }
 
@@ -1482,7 +1481,7 @@ class KeyboardView(context: Context, private val host: Host) : View(context) {
     /** A new field: start from the letters, nothing held. */
     fun reset() {
         shift = Shift.OFF; autoShift = false; alt = Alt.OFF
-        lastShiftTap = NEVER; lastAltTap = NEVER
+        lastAltTap = NEVER
         if (searchKind != null) barChange { searchKind = null; searchText.setLength(0) }
         val start = if (padKind != null) Page.PAD else Page.LETTERS
         if (page != start) show(start)

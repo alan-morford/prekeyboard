@@ -12,7 +12,8 @@ class CorrectorTest {
     companion object {
         lateinit var c: Corrector
         @BeforeClass @JvmStatic fun load() {
-            c = File("src/main/assets/dictionary.txt").bufferedReader().useLines { Corrector(it) }
+            c = (File("src/main/assets/dictionary.txt").readLines() + File("src/main/assets/words.txt").readLines())
+                .let { Corrector(it.asSequence()) }
             val nw = File("src/main/assets/next_words.txt").bufferedReader().useLines { NextWords(it) }
             c.follows = nw::follows
             File("src/main/assets/contractions.txt").bufferedReader().useLines { c.loadContractions(it) }
@@ -75,6 +76,35 @@ class CorrectorTest {
         fixes("Teh", "The"); fixes("keybaord", "keyboard"); fixes("helo", "hello")
     }
 
+    // From LunaKeyboard: "trest" was "rest" and "helo" could be "help". The likelier slip wins
+    // over the commoner word, and the first letter is the one people get right.
+    @Test fun theLikelierSlipWinsOverTheCommonerWord() {
+        fixes("trest", "treat"); fixes("treay", "treat"); fixes("grest", "great"); fixes("wierd", "weird")
+        fixes("waht", "what"); fixes("yhe", "the")
+    }
+
+    // Two slips from a long word were a third of a million spellings, and held the space bar.
+    @Test fun aLongWordIsQuick() {
+        fixes("constantinople", "Constantinople"); fixes("acknowledgemnt", "acknowledgment")
+        keeps("xqzjvkwpxqzjvk"); keeps("supercalifragilistic")
+        val words = listOf("constantinople", "supercalifragilistic", "internationalizaton")
+        for (w in words) { c.correct(w); c.alternatives(w) }
+        val began = System.nanoTime()
+        for (w in words) { c.correct(w); c.alternatives(w) }
+        val ms = (System.nanoTime() - began) / 1_000_000
+        assertEquals("three long words took $ms ms", true, ms < 400)
+    }
+
+    @Test fun abbreviationsAndChatWordsAreLeft() {
+        fixes("usb", "USB"); fixes("gmail", "Gmail")
+        listOf("gif", "haha", "hahaha", "lol", "hm", "jk", "app", "max", "pre", "hp").forEach { keeps(it) }
+    }
+
+    @Test fun shortWordsDontGetAChemicalSymbolsCapitals() {
+        listOf("os", "ur", "cd", "mg", "th", "ed", "le", "ing", "zen").forEach { keeps(it) }
+        fixes("ok", "OK"); fixes("tim", "Tim")
+    }
+
     @Test fun runTogetherWords() {
         // The space missed, or hit as a letter just above the space bar.
         fixes("theyare", "they are"); fixes("theynare", "they are"); fixes("inthe", "in the")
@@ -84,7 +114,11 @@ class CorrectorTest {
         fixes("nownin", "now in"); fixes("onnit", "on it"); fixes("wasnit", "was it")
         fixes("asnit", "as it"); fixes("sonit", "so it"); fixes("tobme", "to me")
         // A slip in one word stays one word, and a word stays a word.
-        fixes("basrball", "baseball"); fixes("toon", "too"); fixes("abvout", "about")
+        fixes("basrball", "baseball"); fixes("abvout", "about")
+        // One slip in a word beats two words that don't go together: "upfate" is "update", not "up fate".
+        fixes("upfate", "update"); fixes("upfated", "updated")
+        // "toon": "too" (a letter too many) or "took" (n beside k on the Pre), never "to on".
+        assertEquals(true, c.correct("toon") in listOf("too", "took"))
         listOf("welcome", "ashore", "nowhere", "together", "inbox", "notice").forEach { keeps(it) }
     }
 

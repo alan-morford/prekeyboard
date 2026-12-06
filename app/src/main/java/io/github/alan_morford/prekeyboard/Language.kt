@@ -80,11 +80,15 @@ class Language(
     }
 
     /**
-     * The dictionary's files, read one after the other. A regional English's own file holds
-     * only how it differs from the US one ("colour", "-color"), so it comes after that.
+     * The dictionary's files, read one after the other. English adds [EXTRA_WORDS], words the
+     * list lacks ("usb", "lol"). A regional English's own file holds only how it differs from
+     * the US one ("colour", "-color"), so it comes after those.
      */
-    val dictionaries: List<String> get() =
-        if (english && dictionaryDir != null) listOf(DICTIONARY, asset(DICTIONARY)) else listOf(asset(DICTIONARY))
+    val dictionaries: List<String> get() = when {
+        english && dictionaryDir != null -> listOf(DICTIONARY, EXTRA_WORDS, asset(DICTIONARY))
+        english -> listOf(DICTIONARY, EXTRA_WORDS)
+        else -> listOf(asset(DICTIONARY))
+    }
 
     /** Whether there is a file [name] for this language (contractions are English only; pinyin has its own). */
     fun has(name: String) = when {
@@ -113,6 +117,7 @@ class Language(
 
     companion object {
         const val DICTIONARY = "dictionary.txt"
+        const val EXTRA_WORDS = "words.txt"
         const val NEXT_WORDS = "next_words.txt"
         const val EMOJI_WORDS = "emoji_words.txt"
         const val CONTRACTIONS = "contractions.txt"

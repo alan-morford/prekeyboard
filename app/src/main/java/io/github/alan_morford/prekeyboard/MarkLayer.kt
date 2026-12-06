@@ -21,14 +21,14 @@ class MarkLayer(context: Context) : View(context) {
 
     /**
      * A corrected word: where it is in the text, what it shows now ([text]: the correction
-     * [fixed], or what was [typed] after a tap put it back), and its box in the field's own
-     * coordinates (left, top, right, and the line to draw on as bottom), which [fieldMatrix]
-     * takes to the screen.
+     * [fixed], or what was [typed] after a tap put it back), and its boxes in the field's own
+     * coordinates (left, top, right, and the line to draw on as bottom), one for each line it
+     * is on ("up fate" can wrap between its words), which [fieldMatrix] takes to the screen.
      */
-    class Mark(val start: Int, val text: String, val local: RectF, val typed: String, val fixed: String) {
+    class Mark(var start: Int, val text: String, val lines: List<RectF>, val typed: String, val fixed: String) {
         val end get() = start + text.length
-        /** Off the field's visible part (scrolled away): kept, but not drawn till it is back. */
-        var visible = true
+        /** The box of the line it ends on: what comes after it is on that line. */
+        val last get() = lines.last()
         /** What a tap on it would show instead. */
         val other get() = if (text == fixed) typed else fixed
     }
@@ -55,10 +55,25 @@ class MarkLayer(context: Context) : View(context) {
 
     fun clear() { if (marks.isNotEmpty()) { marks.clear(); invalidate() } }
 
-    /** The field's text moved by [dx], [dy] in its own coordinates (it scrolled): the marks go with it. */
-    fun shift(dx: Float, dy: Float) {
-        if (marks.isEmpty()) return
-        for (m in marks) m.local.offset(dx, dy)
+    /**
+     * [m]'s word became [now], of another length: the marks after it move along. When it is
+     * shorter, those on its line move left by the difference in width, judged from its letters
+     * (as LunaKeyboard does for a word picked from its bubble). When it is longer, a word after
+     * it may have wrapped onto the next line (measured on the Nexus 7: "ran" to "raen" sent
+     * "away" down, and its line was left at the end of the first): those are dropped, as are
+     * marks on later lines either way, rather than drawn in the wrong place.
+     */
+    fun lengthChanged(m: Mark, now: String) {
+        val delta = now.length - m.text.length
+        if (delta == 0) return
+        val dx = m.lines.sumOf { it.width().toDouble() }.toFloat() * delta / Math.max(1, m.text.length)
+        val gone = ArrayList<Mark>()
+        for (o in marks) {
+            if (o === m || o.start < m.end) continue
+            if (delta < 0 && o.lines.size == 1 && Math.abs(o.last.bottom - m.last.bottom) < 1f) { o.start += delta; o.last.offset(dx, 0f) }
+            else gone += o
+        }
+        marks.removeAll(gone.toSet())
         invalidate()
     }
 
@@ -66,9 +81,8 @@ class MarkLayer(context: Context) : View(context) {
         val m = fieldMatrix ?: return
         if (marks.isEmpty()) return
         getLocationOnScreen(here)
-        for (mark in marks) {
-            if (!mark.visible) continue
-            box.set(mark.local)
+        for (mark in marks) for (line in mark.lines) {
+            box.set(line)
             m.mapRect(box)
             val y = box.bottom - here[1]
             val dash = DASH * dp; val gap = GAP * dp; val thick = THICK * dp

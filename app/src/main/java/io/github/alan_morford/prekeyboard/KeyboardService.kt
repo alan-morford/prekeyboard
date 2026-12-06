@@ -374,9 +374,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         editor = info
         composer.reset()
         clearMarks()
-        // A new field: it may say where its text is, or not.
-        noTextBounds = false
-        lastAnchor = null
         // Where the cursor is as the field opens, the owner put it (or left it): a word it
         // touches gets alternatives, as a word tapped would.
         tapped = true
@@ -463,14 +460,20 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
 
     /**
      * The owner tapped a marked word: it changes to the other (what was typed, or back to the
-     * correction), is measured again for its new length, and the cursor goes back to [from],
-     * where it was before the tap, so typing carries on there and the next tap on the word is
-     * a move of the cursor too.
+     * correction), is measured again for its new length, and the cursor goes to the start of
+     * the word after it ([at] is where the tap put it, inside the word), past the space and
+     * any punctuation, but not past the end of a line. So it is out of the word, and the next
+     * tap on the word swaps it back again.
      */
-    private fun toggleMark(m: MarkLayer.Mark, from: Int) {
+    private fun toggleMark(m: MarkLayer.Mark, at: Int) {
         val ic = currentInputConnection ?: return
         val now = m.other
+        // What follows the word, read before it changes.
+        val after = ic.getTextAfterCursor(m.end - at + NEXT_WORD_PEEK, 0)?.toString()
+            ?.takeIf { it.length >= m.end - at }?.substring(m.end - at) ?: ""
+        val gap = after.indexOfFirst { it.isLetterOrDigit() || it == '\n' }.let { if (it < 0) after.length else it }
         marks?.remove(listOf(m))
+        marks?.lengthChanged(m, now)
         composer.forget()
         ownEdit()
         ic.beginBatchEdit()
@@ -478,9 +481,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         if (ok) ic.setComposingText(now, 1)
         ic.endBatchEdit()
         if (!ok) return
-        // Where the owner was, moved along by the change in length if it was after the word.
-        val back = if (from >= m.end) from + now.length - m.text.length else if (from <= m.start) from else m.start + now.length
-        measure(Pending(m.start, now, m.typed, m.fixed, Runnable { settle() }, back))
+        measure(Pending(m.start, now, m.typed, m.fixed, Runnable { settle() }, m.start + now.length + gap))
     }
 
     /** The marked word that runs from [start] to [end] exactly (a long press selects a word), if any. */
@@ -501,6 +502,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         val m = layer.marks.firstOrNull { it.end == cursor && it.text == it.fixed } ?: return false
         if (ic.getTextBeforeCursor(m.text.length, 0)?.toString() != m.text) return false
         layer.remove(listOf(m))
+        layer.lengthChanged(m, m.typed)
         if (layer.marks.isEmpty()) stopFollowing()
         composer.forget()
         ic.beginBatchEdit()
@@ -525,7 +527,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
      * Called before anything else the keyboard does to the text, since text committed while
      * a word is composing would replace it.
      */
-    private fun settle(box: RectF? = null) {
+    private fun settle(box: List<RectF>? = null) {
         val p = pending ?: return
         pending = null
         main.removeCallbacks(p.timeout)
@@ -541,7 +543,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     private fun stopFollowing() { currentInputConnection?.requestCursorUpdates(0) }
 
     private fun clearMarks() {
-        main.removeCallbacks(remeasure)
         pending?.let { main.removeCallbacks(it.timeout) }
         pending = null
         if (marks?.marks?.isNotEmpty() == true) { marks?.clear(); stopFollowing() }
@@ -549,16 +550,20 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
 
     override fun onUpdateCursorAnchorInfo(info: CursorAnchorInfo) {
         val layer = marks ?: return
-        val was = lastAnchor
-        lastAnchor = Anchor(info)
         val p = pending
         if (p != null && info.composingTextStart == p.start && info.composingText?.toString() == p.text) {
-            var box: RectF? = null
+            // A box for each line the letters are on: a correction of two words ("up fate") can
+            // wrap between them, and one box around both lines ran the dashes from the second
+            // line's start to the first line's end (seen on the Fold6). Spaces are left out.
+            val boxes = ArrayList<RectF>()
             for (i in p.text.indices) {
+                if (p.text[i].isWhitespace()) continue
                 val r = info.getCharacterBounds(p.start + i) ?: continue
-                if (box == null) box = RectF(r) else box.union(r)
+                val cur = boxes.lastOrNull()
+                if (cur != null && r.top < cur.bottom - cur.height() / 2 && r.bottom > cur.top + cur.height() / 2) cur.union(r)
+                else boxes += RectF(r)
             }
-            if (box != null) {
+            for (box in boxes) {
                 // The line under the letters: the baseline when the field says where it is on
                 // this line (Chrome reports the line's bottom instead), else a fifth of the
                 // line up from its bottom, where fonts put it; then a hair below.
@@ -569,112 +574,14 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
                 box.bottom = (if (sameLine) base else box.bottom - line * 0.2f) + line * 0.08f
             }
             layer.fieldMatrix = Matrix(info.matrix)
-            settle(box)
+            settle(boxes.takeIf { it.isNotEmpty() })
             return
         }
-        // The field moved: the marks follow it. Its text may have moved inside it too
-        // (scrolled, or wrapped onto a new line): they follow that as well.
-        if (layer.marks.isNotEmpty()) {
-            layer.fieldMatrix = Matrix(info.matrix)
-            follow(info, was)
-        }
-    }
-
-    /** Where the cursor was, as the field last said: its place in the text, and on screen. */
-    private class Anchor(info: CursorAnchorInfo) {
-        val offset = info.selectionEnd
-        val x = info.insertionMarkerHorizontal
-        val top = info.insertionMarkerTop
-        val bottom = info.insertionMarkerBottom
-    }
-    private var lastAnchor: Anchor? = null
-    /** The field can't say where its text is ([remeasure]): the marks follow the cursor instead. */
-    private var noTextBounds = false
-    private var anchorInfo: CursorAnchorInfo? = null
-    private val remeasure = Runnable { anchorInfo?.let { if (Build.VERSION.SDK_INT >= 34) remeasure(it) } }
-
-    /**
-     * The marks are kept where their words are. From Android 14 the field is asked where the
-     * words are now ([remeasure]), shortly after it last changed. Before that, or when the
-     * field can't say, the marks move as the cursor shows the text has: the cursor moved
-     * without the text changing (the field scrolled), or typing started a new line yet the
-     * cursor stayed on the same height (the text went up a line under it).
-     */
-    private fun follow(info: CursorAnchorInfo, was: Anchor?) {
-        if (Build.VERSION.SDK_INT >= 34 && !noTextBounds) {
-            anchorInfo = info
-            main.removeCallbacks(remeasure)
-            main.postDelayed(remeasure, REMEASURE_MS)
-            return
-        }
-        val now = lastAnchor ?: return
-        if (was == null || now.x.isNaN() || was.x.isNaN() || now.offset < 0 || was.offset < 0) return
-        val dx = now.x - was.x
-        val dy = now.top - was.top
-        val layer = marks ?: return
-        if (now.offset == was.offset) {
-            if (dx != 0f || dy != 0f) layer.shift(dx, dy)
-        } else if (now.offset > was.offset && Math.abs(dy) < 0.5f && dx < 0 &&
-            SystemClock.uptimeMillis() - ownEditAt < OWN_EDIT_MS) {
-            layer.shift(0f, -(now.bottom - now.top))
-        }
-    }
-
-    /**
-     * Whether the field's whole text ends with a newline; null when that can't be told (no
-     * answer, or more text after the cursor than is read).
-     */
-    private fun endsWithNewline(ic: android.view.inputmethod.InputConnection): Boolean? {
-        val after = ic.getTextAfterCursor(TEXT_END_PEEK, 0) ?: return null
-        if (after.length >= TEXT_END_PEEK) return null
-        if (after.isNotEmpty()) return after[after.length - 1] == '\n'
-        val before = ic.getTextBeforeCursor(1, 0) ?: return null
-        return before.isNotEmpty() && before[before.length - 1] == '\n'
-    }
-
-    /** Asks the field where each marked word is now, and moves (or hides, if scrolled away) its mark. */
-    @android.annotation.TargetApi(34)
-    private fun remeasure(info: CursorAnchorInfo) {
-        val ic = currentInputConnection ?: return
-        val layer = marks ?: return
-        if (layer.marks.isEmpty() || pending != null) return
-        // Text ending in a newline has an empty last line, and the field's own TextView throws
-        // on it ("the segment range can't be empty"), crashing the app (Discord, Messenger):
-        // not asked then. The marks stay where they were last measured till the next change.
-        if (endsWithNewline(ic) != false) return
-        val area = RectF()
-        val editor = info.editorBoundsInfo?.editorBounds
-        if (editor != null) { area.set(editor); Matrix(info.matrix).mapRect(area) }
-        else area.set(0f, 0f, resources.displayMetrics.widthPixels.toFloat(), resources.displayMetrics.heightPixels.toFloat())
-        ic.requestTextBoundsInfo(area, mainExecutor) { result ->
-            if (result.resultCode == android.view.inputmethod.TextBoundsInfoResult.CODE_UNSUPPORTED) {
-                noTextBounds = true
-                return@requestTextBoundsInfo
-            }
-            val tb = result.textBoundsInfo ?: return@requestTextBoundsInfo
-            val toField = Matrix()
-            if (layer.fieldMatrix?.invert(toField) != true) return@requestTextBoundsInfo
-            val toScreen = Matrix().also { tb.getMatrix(it) }
-            val r = RectF()
-            for (m in layer.marks) {
-                if (m.start < tb.startIndex || m.end > tb.endIndex) { m.visible = false; continue }
-                var box: RectF? = null
-                for (i in m.start until m.end) {
-                    tb.getCharacterBounds(i, r)
-                    if (r.isEmpty) continue
-                    if (box == null) box = RectF(r) else box.union(r)
-                }
-                if (box == null) { m.visible = false; continue }
-                toScreen.mapRect(box)
-                toField.mapRect(box)
-                // A fifth of the line up from its bottom is where fonts put the baseline; then a hair below.
-                val line = box.height()
-                box.bottom = box.bottom - line * 0.2f + line * 0.08f
-                m.local.set(box)
-                m.visible = true
-            }
-            layer.invalidate()
-        }
+        // The field moved or scrolled: the marks follow it. Each was measured once, in the
+        // field's own coordinates, and the field's matrix takes it to the screen as it is now.
+        // Nothing is guessed from the cursor, nor the words asked for again: that was
+        // LunaKeyboard's way, and the guesses put the marks a line off when text wrapped.
+        if (layer.marks.isNotEmpty()) layer.fieldMatrix = Matrix(info.matrix)
     }
 
     /**
@@ -866,8 +773,9 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
             }
             // A tap on one: the cursor lands in it, from somewhere else. It swaps.
             else if (newSelStart == newSelEnd && newSelStart != oldSelStart && oldSelStart == oldSelEnd) {
-                val m = marks?.marks?.firstOrNull { newSelStart in it.start..it.end && oldSelStart !in it.start..it.end }
-                if (m != null) { toggleMark(m, oldSelStart); return }
+                // A cursor just after the word (nothing follows it) is out of it: a tap swaps it back.
+                val m = marks?.marks?.firstOrNull { newSelStart in it.start..it.end && oldSelStart !in it.start until it.end }
+                if (m != null) { toggleMark(m, newSelStart); return }
             }
         }
         // A selection, or the cursor taken elsewhere: the keyboard's last space is now ordinary.
@@ -1164,6 +1072,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
                 marks?.remove(listOf(m))
                 val ic = currentInputConnection
                 if (ic != null && m.text != m.typed) {
+                    marks?.lengthChanged(m, m.typed)
                     ownEdit()
                     ic.beginBatchEdit()
                     if (ic.setComposingRegion(m.start, m.end)) ic.commitText(m.typed, 1)
@@ -1483,10 +1392,8 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         private const val MAX_TAPPED = 32
         /** A cursor move this soon after the keyboard changed the text is the keyboard's own. */
         private const val OWN_EDIT_MS = 400L
-        /** How long after the field last changed its marked words are looked for again. */
-        private const val REMEASURE_MS = 60L
-        /** How much text after the cursor is read to see how the field's text ends. */
-        private const val TEXT_END_PEEK = 4096
+        /** How far past a tapped word the next word is looked for. */
+        private const val NEXT_WORD_PEEK = 40
         private const val CLIP_DONE = "passed"
         private const val NEXT_WORDS_FILE = "next_words_mine.txt"
         /** Dictionaries kept in memory: the one in use, and the next and the one before. */

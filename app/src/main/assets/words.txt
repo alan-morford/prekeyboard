@@ -1,0 +1,26 @@
+# Words dictionary.txt lacks whose nearest neighbour is another word, so typing them was
+# "corrected" ("usb" to "sub", "haha" to "aha"), in its format (word, tab, score). A word in
+# lower case is left as typed; one with capitals gets them. From LunaKeyboard's own list
+# (github.com/webOSArchive/Lunacy, Apache 2.0), less its webOS names.
+pre	10
+mojo	9
+homebrew	9
+HP	11
+USB	13
+URL	12
+URLs	9
+GIF	12
+GIFs	9
+DIY	10
+ASAP	11
+Gmail	11
+app	14
+max	14
+haha	13
+hahaha	10
+lol	13
+hm	11
+jk	10
+ikr	8
+xd	8
+wi	8

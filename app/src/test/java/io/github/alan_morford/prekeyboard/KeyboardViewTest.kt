@@ -192,6 +192,12 @@ class KeyboardViewTest {
         tap(v, 3, 1.7f); letter(v, 'h'); letter(v, 'i')             // shift once: one capital
         assertEquals("Hi", typed.toString())
 
+        // A second tap, however long after the first, locks it; a third lets go.
+        typed.setLength(0)
+        tap(v, 3, 1.7f); Thread.sleep(600); tap(v, 3, 1.7f); letter(v, 'o'); letter(v, 'k')
+        tap(v, 3, 1.7f); letter(v, 'a')
+        assertEquals("OKa", typed.toString())
+
         typed.setLength(0)
         tap(v, 2, 0.5f); letter(v, 'e'); letter(v, 'e')             // orange once: one alternate
         assertEquals("1e", typed.toString())
@@ -690,9 +696,8 @@ class KeyboardViewTest {
         pick()                                     // spent on the word before
         keyTap(v, 3, 0.7f)                         // shift once: the bar shows "And"
         shot(v, "orange-bar-shift")
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))   // not a double tap
-        keyTap(v, 3, 0.7f)                         // off again
-        keyTap(v, 3, 0.7f); keyTap(v, 3, 0.7f)     // double tap: locked, the bar shows "AND"
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))   // a while later
+        keyTap(v, 3, 0.7f)                         // again: locked, the bar shows "AND"
         shot(v, "orange-bar-caps-lock")
         pick()
         assertEquals(listOf(KeyboardView.CAPS_NONE, KeyboardView.CAPS_FIRST, KeyboardView.CAPS_NONE, KeyboardView.CAPS_ALL), pickCaps)
