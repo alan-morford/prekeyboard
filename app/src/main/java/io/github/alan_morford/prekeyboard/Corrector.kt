@@ -181,21 +181,83 @@ class Corrector(lines: Sequence<String>, val lang: Language = Language.EN_US) {
             // word's, though: the list's two-letter capitals are chemical symbols and the ends
             // of names ("os" is not osmium's "Os", nor "ur" the city of Ur, "cd" cadmium), and
             // its rarer three-letter ones no likelier ("ing" is not the bank). From LunaKeyboard.
+            // A rare word where the word before wants a common one a slip away: "I dint" is "I don't".
+            if (typed == lower || typed == lower.replaceFirstChar { it.uppercaseChar() })
+                realWordSlip(lower, e, context)?.let { return casedLike(typed, it) }
             if (typed != lower || e.word == lower) return null
             val sure = lower.length > 3 || (lower.length == 3 && e.score >= SHORT_CAPITAL_SCORE) || lower in SHORT_CAPITALS
             return if (sure) e.word else null
         }
-        if (lower.length < 2 || '\'' in lower) return null
+        if (lower.length == 1) return loneLetter(typed, lower[0], context)
+        if ('\'' in lower) return null
 
-        val one = nearestScored(lower, 1, ranked = true).firstOrNull()
+        // The nearest few, the one that goes with the word before leading ("I csnt" -> "can't").
+        val one = nearestScored(lower, 3, ranked = true).map { (w, v) -> w to v + fits(context, w) }.maxByOrNull { it.second }
         val accented = accented(lower)
         // One word that only lacks its accents is likelier than two run together ("ideeen" is
         // "ideeën", not "idee en").
-        val two = if (accented != null) null else split(lower)
+        val two = if (accented != null) null else split(lower, context)
         val elided = elision(lower)
-        val best = listOfNotNull(one, two, elided, accented).maxByOrNull { it.second }?.first ?: return null
+        val owned = possessive(lower)
+        var best = listOfNotNull(one, two, elided, accented, owned).maxByOrNull { it.second }?.first ?: return null
+        // A slip that came out an everyday word that is also a contraction ("wrll" -> "well"):
+        // the contraction where the word before makes it all but certain, as typed.
+        if (lang.english) AMBIGUOUS[best.lowercase()]?.let { if (contractionMeant(best.lowercase(), context)) best = it }
         return casedLike(typed, best).takeIf { it != typed }
     }
+
+    /**
+     * The word [w] (known, [e]) was most likely meant as, when it is rare and [context] isn't
+     * a word it follows, but one of the words that do commonly follow [context] is a slip
+     * from it and much likelier ("dint" after "I" is "don't"); null to leave it be.
+     */
+    private fun realWordSlip(w: String, e: Entry, context: String?): String? {
+        if (context == null || e.score > RARE_WORD || follows(context, w)) return null
+        val one = HashMap<String, Float>()
+        edits(w, 0f, one)
+        one.remove(w)
+        val best = pickScored(one, maxCost = 1.3f, minScore = e.score + 1, max = 8, typed = w)
+            .filter { (s, _) -> follows(context, s.lowercase()) }
+            .maxByOrNull { it.second } ?: return null
+        return best.first.takeIf { best.second >= e.score + REAL_WORD_MARGIN }
+    }
+
+    /** How much likelier [w] is for following [context] (a word NextWords says it often follows). */
+    private fun fits(context: String?, w: String): Float =
+        if (context != null && ' ' !in w && follows(context, w.lowercase())) CONTEXT_BONUS else 0f
+
+    /** The language's one-letter words ("a", "I"), common ones only. */
+    private val singles: List<Entry> by lazy {
+        words.values.filter { it.word.length == 1 && it.word[0].isLetter() && it.score >= SINGLE_SCORE }
+    }
+
+    /**
+     * A letter on its own that is no word: the one-letter word on a key next to it ("s" ->
+     * "a", "o" -> "I"), the one that goes with the word before first. Not a letter that is
+     * shorthand for a word ("u", "k") or nowhere near one ("b" in "plan b").
+     */
+    private fun loneLetter(typed: String, c: Char, context: String?): String? {
+        if (lang.english && c in SHORTHAND_LETTERS) return null
+        val best = singles.filter { it.word.lowercase() !in removed && adjacent(c, it.word[0].lowercaseChar()) }
+            .maxByOrNull { it.score + fits(context, it.word) } ?: return null
+        return casedLike(typed, best.word).takeIf { it != typed }
+    }
+
+    /**
+     * [w] as a name's possessive with its apostrophe left out ("mandys" -> "Mandy's"), and how
+     * likely, on the same scale as [nearestScored]. Names only: "emails" is more likely a
+     * plural than "email's". English only: German writes "Mandys" so.
+     */
+    private fun possessive(w: String): Pair<String, Float>? {
+        if (!lang.english || w.length < 4 || w.last() != 's') return null
+        val e = entry(w.dropLast(1)) ?: return null
+        if (!e.word[0].isUpperCase()) return null
+        return "${e.word}'s" to e.score - COST_WEIGHT * MISSED_APOSTROPHE
+    }
+
+    /** The dictionary entry a spelling stands for: a contraction without its apostrophe ("dont", "im") for the contraction. */
+    private fun lookup(s: String): Entry? =
+        (if (lang.english) CONTRACTIONS[s]?.let { entry(it.lowercase()) } else null) ?: entry(s)
 
     /** [w] typed without the accents of a word ("deja" for "déjà"), however many it has. */
     private fun accented(w: String): Pair<String, Float>? {
@@ -323,8 +385,30 @@ class Corrector(lines: Sequence<String>, val lang: Language = Language.EN_US) {
         edits(w, 0f, one)
         pickScored(one, maxCost = if (w.length <= 3) 0.6f else 1.3f, minScore = if (w.length <= 3) 12 else 5, max, typed = typed)
             .let { if (it.isNotEmpty()) return it }
+        if (w.length == 4) return pickScored(nextDoorTwice(w), maxCost = 1.2f, minScore = FOUR_TWO_SCORE, max, typed = typed)
         if (w.length < 5) return emptyList()
-        return pickScored(twoSlips(w, one), maxCost = 1.9f, minScore = 9, max, typed = typed)
+        // A long word two slips off has few neighbours to mix it up with: a rarer word will do ("undetluning").
+        val minScore = when { w.length >= 10 -> 4; w.length >= 8 -> 6; else -> 9 }
+        return pickScored(twoSlips(w, one), maxCost = 1.9f, minScore = minScore, max, typed = typed)
+    }
+
+    /**
+     * [w] with two of its letters each changed for the key next door ("glsf" for "glad"): the
+     * only two slips a four-letter word is looked for with, any others finding too many words.
+     */
+    private fun nextDoorTwice(w: String): HashMap<String, Float> {
+        val out = HashMap<String, Float>()
+        val sb = StringBuilder(w)
+        for (i in w.indices) for (a in ALPHABET) {
+            if (a == w[i] || !adjacent(w[i], a)) continue
+            sb.setCharAt(i, a)
+            for (j in i + 1 until w.length) for (b in ALPHABET) {
+                if (b == w[j] || !adjacent(w[j], b)) continue
+                sb.setCharAt(j, b); out[sb.toString()] = 1.2f; sb.setCharAt(j, w[j])
+            }
+            sb.setCharAt(i, w[i])
+        }
+        return out
     }
 
     /**
@@ -344,34 +428,66 @@ class Corrector(lines: Sequence<String>, val lang: Language = Language.EN_US) {
     }
 
     /**
-     * [w] as two words whose space was missed ("theyare") or hit as a letter just above the
-     * space bar ("theynare"), and how likely, on the same scale as [nearestScored]. Both
-     * words must be everyday ones, so a typo is never taken apart into rare bits.
+     * [w] as words whose space was missed ("theyare") or hit as a letter just above the space
+     * bar ("theynare"), and how likely, on the same scale as [nearestScored]. One of two
+     * words may have a slip of its own ("thatsycks" -> "that sucks"), or the second may be
+     * two words again ("seeyounsoon" -> "see you soon"); [deep] false allows neither. Every word must be an everyday one,
+     * so a typo is never taken apart into rare bits.
      */
-    private fun split(w: String): Pair<String, Float>? {
+    private fun split(w: String, context: String? = null, deep: Boolean = true): Pair<String, Float>? {
         if (w.length < 3) return null
         var best: Pair<String, Float>? = null
         fun consider(a: String, b: String, cost: Float) {
-            val ea = entry(a) ?: return
-            val eb = entry(b) ?: return
-            if (ea.score < halfScore(a) || eb.score < halfScore(b)) return
-            val paired = follows(a, b)
+            val ea = whole(a)
+            val eb = whole(b)
+            // The words, with how likely each is: as typed, or one slip away (one of them only),
+            // and the second maybe two words run together again, as typed.
+            val (wa, va) = ea ?: (if (eb != null && deep) slipped(a) else null) ?: return
+            val (wb, vb) = eb ?: (if (ea != null && deep) listOfNotNull(slipped(b), split(b, a, deep = false)).maxByOrNull { it.second } else null) ?: return
+            val firstOfB = wb.substringBefore(' ')
+            val paired = follows(wa.lowercase(), firstOfB.lowercase())
+            // A contraction typed without its apostrophe ("itd" for "it'd") is half of a split
+            // only beside a word it goes with: "I don't", but never "we it'd" for "weitd" ("weird").
+            if (!paired && ('\'' in wa && '\'' !in a || '\'' in firstOfB && '\'' !in b)) return
             // Two little words that don't go together ("to on" for "toon") are likelier a slip
             // in one word, so such a split costs more and loses to a common word nearby ("too"),
             // but beats a rare one ("innit" for "onnit"), and stands when nothing is near
             // ("nownin" -> "now in"). A longer pair ("I went", "the dog") has no extra cost.
-            val little = !paired && a.length + b.length < 6 && maxOf(a.length, b.length) < 4
+            val little = !paired && wa.length + firstOfB.length < 6 && maxOf(wa.length, firstOfB.length) < 4
             val pair = (if (paired) 0f else UNPAIRED) + (if (little) LITTLE_PAIR else 0f)
-            val value = minOf(ea.score, eb.score) - COST_WEIGHT * cost - pair
-            if (best == null || value > best!!.second) best = "${ea.word} ${eb.word}" to value
+            val value = minOf(va, vb) - COST_WEIGHT * cost - pair + fits(context, wa)
+            if (best == null || value > best!!.second) best = "$wa $wb" to value
         }
         for (i in 1 until w.length) consider(w.substring(0, i), w.substring(i), MISSED_SPACE)
         for (i in 1 until w.length - 1) if (w[i] in ABOVE_SPACE) consider(w.substring(0, i), w.substring(i + 1), SPACE_AS_LETTER)
         return best
     }
 
-    /** How common a word must be to be one half of a split: very, when it is short. */
-    private fun halfScore(w: String) = when (w.length) { 1 -> 24; 2 -> 18; 3 -> 14; else -> 10 }
+    /** [h], a part of a split, as an everyday word as typed ("dont" as "don't"), with its score; null if it isn't one. */
+    private fun whole(h: String): Pair<String, Float>? {
+        val e = lookup(h) ?: return null
+        return if (e.score < halfScore(h)) null else e.word to e.score.toFloat()
+    }
+
+    /**
+     * [h], a part of a split, as the likeliest everyday word one key off it ("sycks" for
+     * "sucks"), and how likely; null if none. Only the key next door, in a common word of
+     * five letters or more: any slip in any word took words the dictionary lacks apart
+     * ("livestreamed" became "lives treated", "pokemons" "poke Mona").
+     */
+    private fun slipped(h: String): Pair<String, Float>? {
+        if (h.length < 5) return null
+        val one = HashMap<String, Float>()
+        val sb = StringBuilder(h)
+        for (i in h.indices) for (c in ALPHABET) {
+            if (c == h[i] || !adjacent(h[i], c)) continue
+            sb.setCharAt(i, c); one[sb.toString()] = 0.6f; sb.setCharAt(i, h[i])
+        }
+        return pickScored(one, 0.6f, SLIPPED_SCORE, 1, typed = h).firstOrNull()
+    }
+
+    /** How common a word must be to be one part of a split: very, when it is short. */
+    private fun halfScore(w: String) = when (w.length) { 1 -> 24; 2 -> 18; 3 -> 14; in 4..6 -> 10; else -> 7 }
 
     /** The best known words among [cands]: common, and cheap to reach. Best first. */
     private fun pick(cands: Map<String, Float>, maxCost: Float, minScore: Int, max: Int,
@@ -389,9 +505,12 @@ class Corrector(lines: Sequence<String>, val lang: Language = Language.EN_US) {
         val found = ArrayList<Pair<Entry, Float>>()
         for ((s, cost) in cands) {
             if (cost > maxCost) continue
-            val e = entry(s) ?: continue
+            // A slip in a contraction typed without its apostrophe ("csnt", "wpuldnt") is found
+            // as the contraction, a little dearer; not a short one ("om" is no slip for "I'm").
+            val contraction = if (lang.english && s.length >= 4) CONTRACTIONS[s]?.let { entry(it.lowercase()) } else null
+            val e = contraction ?: entry(s) ?: continue
             if (e.score < minScore) continue
-            var charge = cost
+            var charge = cost + if (contraction != null) CONTRACTION_SLIP else 0f
             if (typed != null && s.isNotEmpty() && typed.isNotEmpty() && s[0] != typed[0]) {
                 val swapped = s.length > 1 && typed.length > 1 && s[0] == typed[1] && s[1] == typed[0]
                 if (!swapped) charge += FIRST_LETTER
@@ -690,6 +809,22 @@ class Corrector(lines: Sequence<String>, val lang: Language = Language.EN_US) {
          * as much, and "up fate" won then too.
          */
         private const val UNPAIRED = 4f
+        /** Added for a word that often follows the word before it: about a word 3 times as common. */
+        private const val CONTEXT_BONUS = 1.5f
+        /** A known word this rare may be a slip for a common one the word before calls for... */
+        private const val RARE_WORD = 9
+        /** ...when that one, its slip weighed, is this much likelier (log2: 16 times). */
+        private const val REAL_WORD_MARGIN = 4f
+        /** How common a four-letter word must be to be found two keys off. */
+        private const val FOUR_TWO_SCORE = 12
+        /** How common the word with a slip in a split must be. */
+        private const val SLIPPED_SCORE = 12
+        /** What finding a contraction through a slip in it costs on top of the slip. */
+        private const val CONTRACTION_SLIP = 0.6f
+        /** How common a one-letter word must be for a lone letter beside it to become it. */
+        private const val SINGLE_SCORE = 20
+        /** Letters typed on their own as shorthand for a word: "u" for you, "k" for OK. */
+        private const val SHORTHAND_LETTERS = "uk"
         /** Taken off a split of two little words that don't go together. */
         private const val LITTLE_PAIR = 3f
 

@@ -56,6 +56,19 @@ class ComposerTest {
         assertEquals("wait... ", text.toString())
     }
 
+    @Test fun aPeriodInANumberGetsNoSpaceWhenTheFieldIsSlowToShowTheDigit() {
+        // A field a key behind, as Chrome is when typing fast: it shows what was there before the last key.
+        val shown = StringBuilder()
+        val slow = object : Composer.Field {
+            override fun before(n: Int): CharSequence = shown.substring(Math.max(0, shown.length - n))
+            override fun delete(n: Int) { text.setLength(Math.max(0, text.length - n)) }
+            override fun commit(s: String) { shown.setLength(0); shown.append(text); text.append(s) }
+        }
+        val c = Composer(slow) { now }
+        for (ch in "1.4.5") { c.type(ch.toString(), on); now += 100 }
+        assertEquals("1.4.5", text.toString())
+    }
+
     @Test fun noSpaceAfterPunctuationInNumbersLinksAndOnItsOwn() {
         type("1,000 10:30 3.14 ")
         assertEquals("1,000 10:30 3.14 ", text.toString())

@@ -1439,6 +1439,8 @@ class KeyboardView(context: Context, private val host: Host) : View(context) {
                     Shift.LOCK -> Shift.OFF
                 }
                 autoShift = false
+                // Shift cancels the orange key, once or locked: the owner wants letters.
+                if (alt != Alt.OFF) { alt = Alt.OFF; lastAltTap = NEVER }
             }
             // Tap: the next key types its printed alternate. Double tap: locked on. Tap while
             // on: off again. The same rhythm as shift, as on the Pre.

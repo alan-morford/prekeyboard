@@ -1,5 +1,9 @@
 package io.github.alan_morford.prekeyboard
 
+import android.text.style.SuggestionSpan
+import android.text.Spanned
+import android.text.SpannableStringBuilder
+import android.text.SpannableString
 import android.Manifest
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -7,9 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.SharedPreferences
 import android.inputmethodservice.InputMethodService
-import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -21,7 +23,6 @@ import android.text.InputType
 import android.view.KeyEvent
 import android.view.Gravity
 import android.view.View
-import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
@@ -47,6 +48,10 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         override fun after(n: Int): CharSequence = currentInputConnection?.getTextAfterCursor(n, 0) ?: ""
         override fun delete(n: Int) { currentInputConnection?.deleteSurroundingText(n, 0) }
         override fun commit(s: String) { currentInputConnection?.commitText(s, 1) }
+        // The app marks the correction as its own (Android's auto-correction underline).
+        override fun commitCorrected(fixed: String, typed: String, after: String) {
+            currentInputConnection?.commitText(SpannableStringBuilder(corrected(fixed, typed)).append(after), 1)
+        }
         override fun batch(block: () -> Unit) {
             val ic = currentInputConnection
             ic?.beginBatchEdit()
@@ -97,16 +102,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     private class FamilyWords(val next: NextWords, val emoji: EmojiWords)
 
     private var dictionary: Dictionary? = null
-    // Only the loading thread touches these two.
-    /**
-     * The dictionary in use and the ones a flick either way would bring, oldest first: those
-     * two are read ahead once the one in use is in, since on an old tablet a dictionary takes
-     * seconds to read.
-     */
-    private val dictionaries = LinkedHashMap<String, Dictionary>()
-    private val families = HashMap<String, FamilyWords>()
-    private val loading = HandlerThread("dictionary").apply { start() }
-    private val loadHandler = Handler(loading.looper)
 
     /**
      * Makes [lang] the language typed in. A dictionary is 60,000 to 90,000 words: read off
@@ -138,6 +133,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
             return
         }
         loadHandler.post {
+            if (wordsFor != lang) return@post                // flicked on, or this keyboard is gone
             val fam = families.getOrPut(lang.family) { readFamily(app, lang) }
             val dict = keep(lang) { readDictionary(app, lang) }
             dict.corrector.follows = fam.next::follows
@@ -159,8 +155,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
 
     // --- Pinyin --------------------------------------------------------------------------------
 
-    /** Chinese's words by their pinyin, once read (it stays read: one file, whichever language is next). */
-    @Volatile private var pinyinEngine: Pinyin? = null
     /** The same, while Chinese is the language typed in. */
     private var pinyin: Pinyin? = null
     /** The pinyin typed so far, shown in the field as composing text. */
@@ -296,7 +290,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         val i = s.languages.indexOf(s.language)
         val n = s.languages.size
         val next = s.languages[((i + step) % n + n) % n]
-        settle()
         composer.forget()
         commitSpelling()
         Settings.update(this) { it.copy(language = next) }
@@ -333,7 +326,10 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         saveNextWords()
         live.quitSafely()
         suggestThread.quitSafely()
-        loading.quitSafely()
+        // The loading thread and what it read stay, for the next keyboard; nothing more is read for this one.
+        wordsFor = null
+        composer.corrector = null; decoder = null; emojiWords = null; nextWords = null; dictionary = null
+        savePinyin(); pinyin = null
         super.onDestroy()
     }
 
@@ -349,23 +345,19 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     }
 
     /**
-     * The keys at the bottom of a view as tall as the window allows, under the transparent
-     * layer that draws the corrected words' dashes over the app. Only the keys take touches,
-     * and only they push the app up ([onComputeInsets]).
+     * The keys at the bottom of a view as tall as the window allows. Only the keys take
+     * touches, and only they push the app up ([onComputeInsets]).
      */
     override fun onCreateInputView(): View {
         val kb = KeyboardView(this, this)
-        val layer = MarkLayer(this)
         val frame = object : FrameLayout(this) {
             override fun onMeasure(widthSpec: Int, heightSpec: Int) {
                 val h = MeasureSpec.getSize(heightSpec).takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
                 super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
             }
         }
-        frame.addView(layer, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         frame.addView(kb, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         view = kb
-        marks = layer
         return frame
     }
 
@@ -415,95 +407,99 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         Thread { runCatching { File(file.path + ".new").apply { writeText(text) }.renameTo(file) } }.start()
     }
 
-    // --- Corrected words: the orange dashes ------------------------------------------------
+    // --- Corrected words -------------------------------------------------------------------
 
-    private var marks: MarkLayer? = null
+    /**
+     * A corrected word: where it is in the text, and what it shows now ([text]: the correction
+     * [fixed], or what was [typed] after a tap put it back). The app draws its mark: the word
+     * goes in with Android's auto-correction span, and a field that knows it underlines it in
+     * its own place and colour (Chrome and the WebView don't). The keyboard only keeps track,
+     * for a tap on the word to swap it, a backspace to undo it and a long press to keep it.
+     */
+    private class Mark(var start: Int, val text: String, val typed: String, val fixed: String) {
+        val end get() = start + text.length
+        /** What a tap on it would show instead. */
+        val other get() = if (text == fixed) typed else fixed
+    }
+
+    private val marks = ArrayList<Mark>()
     /** Return went in as a new line after the word it finished: one more character past it. */
     private var newlineAfter = 0
 
-    /**
-     * A marked word being measured as composing text, waiting for the field to say where it
-     * is; then the cursor goes to [returnTo], when there is one (back where the owner was
-     * typing, after a tap swapped the word).
-     */
-    private class Pending(val start: Int, val text: String, val typed: String, val fixed: String,
-                          val timeout: Runnable, val returnTo: Int? = null)
-    private var pending: Pending? = null
+    /** [fixed], autocorrected from [typed], with the span that says so. */
+    private fun corrected(fixed: String, typed: String): CharSequence = SpannableString(fixed).apply {
+        setSpan(SuggestionSpan(this@KeyboardService, arrayOf(typed), SuggestionSpan.FLAG_AUTO_CORRECTION),
+            0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
 
-    /**
-     * Autocorrect just made [fixed] of [typed], [tail] characters before the cursor. To learn
-     * where it is on screen, it is made the composing text for a moment: a field says where
-     * its composing text is (CursorAnchorInfo), and nothing else. Once it has said, or after
-     * a short wait, the word is plain text again ([settle]).
-     */
+    private fun addMark(m: Mark) {
+        marks += m
+        while (marks.size > MAX_MARKS) marks.removeAt(0)
+    }
+
+    /** [m]'s word became [now], of another length: the marks after it move along. */
+    private fun lengthChanged(m: Mark, now: String) {
+        val delta = now.length - m.text.length
+        if (delta != 0) for (o in marks) if (o !== m && o.start >= m.end) o.start += delta
+    }
+
+    /** Autocorrect just made [fixed] of [typed], [tail] characters before the cursor: it is kept track of. */
     private fun markCorrection(typed: String, fixed: String, tail: Int) {
-        settle()
         val ic = currentInputConnection ?: return
-        if (marks == null) return
         val before = ic.getTextBeforeCursor(fixed.length + tail, 0)?.toString() ?: return
         if (before.length != fixed.length + tail || !before.startsWith(fixed)) return
         val cursor = cursorPosition(ic) ?: return
         val start = cursor - tail - fixed.length
         if (start < 0) return
-        ownEdit()
-        if (!ic.setComposingRegion(start, start + fixed.length)) return
-        measure(Pending(start, fixed, typed, fixed, Runnable { settle() }))
-    }
-
-    /** Asks the field where [p]'s word (composing now) is; [settle] once it says, or after a wait. */
-    private fun measure(p: Pending) {
-        val ic = currentInputConnection ?: return
-        pending = p
-        ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR)
-        main.postDelayed(p.timeout, ANCHOR_WAIT_MS)
+        addMark(Mark(start, fixed, typed, fixed))
     }
 
     /**
      * The owner tapped a marked word: it changes to the other (what was typed, or back to the
-     * correction), is measured again for its new length, and the cursor goes to the start of
-     * the word after it ([at] is where the tap put it, inside the word), past the space and
-     * any punctuation, but not past the end of a line. So it is out of the word, and the next
-     * tap on the word swaps it back again.
+     * correction), and the cursor goes to the start of the word after it ([at] is where the
+     * tap put it, inside the word), past the space and any punctuation, but not past the end
+     * of a line. So it is out of the word, and the next tap on the word swaps it back again.
      */
-    private fun toggleMark(m: MarkLayer.Mark, at: Int) {
+    private fun toggleMark(m: Mark, at: Int) {
         val ic = currentInputConnection ?: return
         val now = m.other
         // What follows the word, read before it changes.
         val after = ic.getTextAfterCursor(m.end - at + NEXT_WORD_PEEK, 0)?.toString()
             ?.takeIf { it.length >= m.end - at }?.substring(m.end - at) ?: ""
         val gap = after.indexOfFirst { it.isLetterOrDigit() || it == '\n' }.let { if (it < 0) after.length else it }
-        marks?.remove(listOf(m))
-        marks?.lengthChanged(m, now)
+        marks.remove(m)
+        lengthChanged(m, now)
         composer.forget()
         ownEdit()
         ic.beginBatchEdit()
         val ok = ic.setComposingRegion(m.start, m.end)
-        if (ok) ic.setComposingText(now, 1)
+        if (ok) {
+            ic.commitText(if (now == m.fixed) corrected(now, m.typed) else now, 1)
+            val to = m.start + now.length + gap
+            ic.setSelection(to, to)
+        }
         ic.endBatchEdit()
-        if (!ok) return
-        measure(Pending(m.start, now, m.typed, m.fixed, Runnable { settle() }, m.start + now.length + gap))
+        if (ok) addMark(Mark(m.start, now, m.typed, m.fixed))
     }
 
     /** The marked word that runs from [start] to [end] exactly (a long press selects a word), if any. */
-    private fun markSelected(start: Int, end: Int) = marks?.marks?.firstOrNull { it.start == start && it.end == end }
+    private fun markSelected(start: Int, end: Int) = marks.firstOrNull { it.start == start && it.end == end }
 
     /** The word the add-to-dictionary popup was opened for by a long press on a marked word. */
-    private var askedMark: MarkLayer.Mark? = null
+    private var askedMark: Mark? = null
 
     /**
      * Backspace is about to take the last letter of a word autocorrect changed: it puts back
      * what was typed instead, and the next backspace deletes from there. True when it did.
      */
     private fun backspaceIntoMark(): Boolean {
-        val layer = marks ?: return false
-        if (layer.marks.isEmpty() || pending != null) return false
+        if (marks.isEmpty()) return false
         val ic = currentInputConnection ?: return false
         val cursor = cursorPosition(ic) ?: return false
-        val m = layer.marks.firstOrNull { it.end == cursor && it.text == it.fixed } ?: return false
+        val m = marks.firstOrNull { it.end == cursor && it.text == it.fixed } ?: return false
         if (ic.getTextBeforeCursor(m.text.length, 0)?.toString() != m.text) return false
-        layer.remove(listOf(m))
-        layer.lengthChanged(m, m.typed)
-        if (layer.marks.isEmpty()) stopFollowing()
+        marks.remove(m)
+        lengthChanged(m, m.typed)
         composer.forget()
         ic.beginBatchEdit()
         ic.deleteSurroundingText(m.text.length, 0)
@@ -522,67 +518,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         return et.startOffset + et.selectionEnd
     }
 
-    /**
-     * The correction being measured is plain text again, and marked if [box] says where it is.
-     * Called before anything else the keyboard does to the text, since text committed while
-     * a word is composing would replace it.
-     */
-    private fun settle(box: List<RectF>? = null) {
-        val p = pending ?: return
-        pending = null
-        main.removeCallbacks(p.timeout)
-        ownEdit()
-        val ic = currentInputConnection
-        ic?.finishComposingText()
-        if (box != null) marks?.add(MarkLayer.Mark(p.start, p.text, box, p.typed, p.fixed))
-        else if (marks?.marks.isNullOrEmpty()) stopFollowing()
-        p.returnTo?.let { ic?.setSelection(it, it) }
-    }
-
-    /** No marks left to keep in place: the field needn't report every move. */
-    private fun stopFollowing() { currentInputConnection?.requestCursorUpdates(0) }
-
-    private fun clearMarks() {
-        pending?.let { main.removeCallbacks(it.timeout) }
-        pending = null
-        if (marks?.marks?.isNotEmpty() == true) { marks?.clear(); stopFollowing() }
-    }
-
-    override fun onUpdateCursorAnchorInfo(info: CursorAnchorInfo) {
-        val layer = marks ?: return
-        val p = pending
-        if (p != null && info.composingTextStart == p.start && info.composingText?.toString() == p.text) {
-            // A box for each line the letters are on: a correction of two words ("up fate") can
-            // wrap between them, and one box around both lines ran the dashes from the second
-            // line's start to the first line's end (seen on the Fold6). Spaces are left out.
-            val boxes = ArrayList<RectF>()
-            for (i in p.text.indices) {
-                if (p.text[i].isWhitespace()) continue
-                val r = info.getCharacterBounds(p.start + i) ?: continue
-                val cur = boxes.lastOrNull()
-                if (cur != null && r.top < cur.bottom - cur.height() / 2 && r.bottom > cur.top + cur.height() / 2) cur.union(r)
-                else boxes += RectF(r)
-            }
-            for (box in boxes) {
-                // The line under the letters: the baseline when the field says where it is on
-                // this line (Chrome reports the line's bottom instead), else a fifth of the
-                // line up from its bottom, where fonts put it; then a hair below.
-                val base = info.insertionMarkerBaseline
-                val sameLine = !base.isNaN() && Math.abs(info.insertionMarkerBottom - box.bottom) < 1f &&
-                    base < info.insertionMarkerBottom - 0.5f
-                val line = box.height()
-                box.bottom = (if (sameLine) base else box.bottom - line * 0.2f) + line * 0.08f
-            }
-            layer.fieldMatrix = Matrix(info.matrix)
-            settle(boxes.takeIf { it.isNotEmpty() })
-            return
-        }
-        // The field moved or scrolled: the marks follow it. Each was measured once, in the
-        // field's own coordinates, and the field's matrix takes it to the screen as it is now.
-        // Nothing is guessed from the cursor, nor the words asked for again: that was
-        // LunaKeyboard's way, and the guesses put the marks a line off when text wrapped.
-        if (layer.marks.isNotEmpty()) layer.fieldMatrix = Matrix(info.matrix)
-    }
+    private fun clearMarks() = marks.clear()
 
     /**
      * A mark the cursor is at or before may have been typed over, deleted or moved along by
@@ -590,13 +526,12 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
      * its word. Marks well behind the cursor can't have changed, since editing happens at it.
      */
     private fun checkMarks(reported: Int) {
-        val layer = marks ?: return
-        if (layer.marks.isEmpty() || pending != null) return
+        if (marks.isEmpty()) return
         val ic = currentInputConnection ?: return
         // Where the cursor is now: a report can be stale by the time it arrives (the keyboard
         // moved the cursor again since), and the text read here is the text at the cursor now.
         val cursor = cursorPosition(ic) ?: reported
-        val gone = layer.marks.filter { m ->
+        val gone = marks.filter { m ->
             if (m.end < cursor - 1) return@filter false
             val ok = when {
                 m.end - cursor > MAX_MARK_REACH || cursor - m.start > MAX_MARK_REACH -> false
@@ -609,10 +544,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
             }
             !ok
         }
-        if (gone.isNotEmpty()) {
-            layer.remove(gone)
-            if (layer.marks.isEmpty()) stopFollowing()
-        }
+        marks.removeAll(gone.toSet())
     }
 
     // --- Paste ------------------------------------------------------------------------------
@@ -665,7 +597,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     }
 
     override fun onPaste() {
-        settle()
         val t = clipText()
         pasted()
         if (t == null) return
@@ -691,7 +622,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         val choice = Media.choose(kind, item) { mime -> accepted.any { ClipDescription.compareMimeTypes(mime, it) } }
         if (choice == null) {
             val link = Media.link(item) ?: return
-            settle(); ownEdit(); composer.forget()
+            ownEdit(); composer.forget()
             currentInputConnection?.commitText(link, 1)
             refreshBar()
             v.mediaSays(kind, "This app takes no ${kind.noun}: here's the link")
@@ -708,7 +639,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
                 if (uri == null) { v.mediaSays(kind, "Couldn't fetch that one. Try again?"); return@post }
                 val ic = currentInputConnection ?: return@post
                 val info = InputContentInfo(uri, ClipDescription(item.title.ifEmpty { kind.noun }, arrayOf(choice.mime)), Uri.parse(choice.file.url))
-                settle(); ownEdit(); composer.forget()
+                ownEdit(); composer.forget()
                 val sent = Build.VERSION.SDK_INT >= 25 &&
                     ic.commitContent(info, InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null)
                 if (sent) { v.mediaSays(kind, "Sent", 900); Klipy.shared(this, kind, item, query) }
@@ -763,7 +694,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         // Selecting changes no text (and text "before the cursor" is then before the selection):
         // the marks are checked once the cursor is a cursor again.
         if (newSelStart == newSelEnd) checkMarks(newSelStart)
-        if (pending == null && SystemClock.uptimeMillis() - ownEditAt > OWN_EDIT_MS) {
+        if (SystemClock.uptimeMillis() - ownEditAt > OWN_EDIT_MS) {
             // A long press on a marked word selects it. Showing what was typed (tapped back to it),
             // the keyboard offers to keep that; showing the correction, it is just a selection.
             val held = if (newSelStart != newSelEnd) markSelected(newSelStart, newSelEnd) else null
@@ -774,7 +705,7 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
             // A tap on one: the cursor lands in it, from somewhere else. It swaps.
             else if (newSelStart == newSelEnd && newSelStart != oldSelStart && oldSelStart == oldSelEnd) {
                 // A cursor just after the word (nothing follows it) is out of it: a tap swaps it back.
-                val m = marks?.marks?.firstOrNull { newSelStart in it.start..it.end && oldSelStart !in it.start until it.end }
+                val m = marks.firstOrNull { newSelStart in it.start..it.end && oldSelStart !in it.start until it.end }
                 if (m != null) { toggleMark(m, newSelStart); return }
             }
         }
@@ -1007,7 +938,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     }
 
     override fun onPick(i: Int, caps: Int) {
-        settle()
         val shown = bar.getOrNull(i)?.takeIf { it.isNotEmpty() } ?: return
         // Shift on (or the sentence's capital waiting): the word goes in with it.
         val word = if (i == 2 && barEmoji) shown else withCaps(shown, caps)
@@ -1069,10 +999,10 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         askedMark?.let { m ->
             askedMark = null
             if (m.typed == word) {
-                marks?.remove(listOf(m))
+                marks.remove(m)
                 val ic = currentInputConnection
                 if (ic != null && m.text != m.typed) {
-                    marks?.lengthChanged(m, m.typed)
+                    lengthChanged(m, m.typed)
                     ownEdit()
                     ic.beginBatchEdit()
                     if (ic.setComposingRegion(m.start, m.end)) ic.commitText(m.typed, 1)
@@ -1143,7 +1073,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     }
 
     override fun onSwipe(xs: FloatArray, ys: FloatArray, caps: Int) {
-        settle()
         liveGeneration++
         liveHandler.removeCallbacksAndMessages(null)
         val d = decoder ?: run { swipeLikely = null; return }
@@ -1181,7 +1110,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     // --- What the keyboard reports ----------------------------------------------------------
 
     override fun onText(text: String) {
-        settle()
         if (voice.on) voice.stop(now = true)
         ownEdit()
         if (pinyinTyping()) { pinyinText(text); return }
@@ -1213,7 +1141,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     }
 
     override fun onBackspace(word: Boolean) {
-        settle()
         if (voice.on) voice.stop(now = true)
         ownEdit()
         if (spelling.isNotEmpty()) {
@@ -1234,7 +1161,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     }
 
     override fun onEnter() {
-        settle()
         if (voice.on) voice.stop(now = true)
         ownEdit()
         // Return while pinyin is being typed puts it in as letters, as typed.
@@ -1266,7 +1192,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
     }
 
     override fun onCursor(dx: Int, dy: Int, select: Boolean) {
-        settle()
         composer.forget()
         ownEdit()
         val code = when {
@@ -1308,7 +1233,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
 
     private val voiceOut: Voice.Out = object : Voice.Out {
         override fun partial(text: String) {
-            settle()
             val ic = currentInputConnection ?: return
             if (text.isEmpty()) {
                 if (voiceComposing) { ic.setComposingText("", 1); ic.finishComposingText(); voiceComposing = false }
@@ -1320,7 +1244,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         }
 
         override fun final(text: String) {
-            settle()
             val ic = currentInputConnection ?: return
             ownEdit()
             if (!voiceComposing) { voiceStart(); composer.forget() }
@@ -1348,7 +1271,6 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
      * keyboard (Google voice typing, say) is switched to instead, if there is one.
      */
     override fun onVoice() {
-        settle()
         if (voice.on) { voice.stop(); return }
         if (!voice.available()) {
             if (!switchToVoiceKeyboard()) view?.voiceLine = "No speech input on this device"
@@ -1384,6 +1306,22 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
 
     companion object {
         private const val TAG = "PreKeyboard"
+
+        // The words are the process's, not one keyboard's: the system may make a new keyboard
+        // several times over in seconds (it did, out of memory, on an OUKITEL C62), and each
+        // reading its own dictionaries ran a 192 MB heap out. Only the loading thread touches
+        // these two.
+        /**
+         * The dictionary in use and the ones a flick either way would bring, oldest first: those
+         * two are read ahead once the one in use is in, since on an old tablet a dictionary takes
+         * seconds to read.
+         */
+        private val dictionaries = LinkedHashMap<String, Dictionary>()
+        private val families = HashMap<String, FamilyWords>()
+        private val loadHandler by lazy { Handler(HandlerThread("dictionary").apply { start() }.looper) }
+        /** Chinese's words by their pinyin, once read (it stays read: one file, whichever language is next). */
+        @Volatile private var pinyinEngine: Pinyin? = null
+
         /** A word the owner kept: as likely, to the swipe decoder, as a fairly common word. */
         private const val LEARNED_SCORE = 10
         /** The characters the owner picked for which pinyin. */
@@ -1399,9 +1337,10 @@ class KeyboardService : InputMethodService(), KeyboardView.Host,
         /** Dictionaries kept in memory: the one in use, and the next and the one before. */
         private const val KEEP_DICTIONARIES = 3
         /** How long a correction waits to be told where it is on screen, before it goes unmarked. */
-        private const val ANCHOR_WAIT_MS = 400L
         /** Farther than this from the cursor, a mark isn't looked for in the text: it's dropped. */
         private const val MAX_MARK_REACH = 2000
+        /** The most corrected words kept track of: each costs a look at the text when the cursor nears it. */
+        private const val MAX_MARKS = 8
         /** EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING (API 26): an incognito field. */
         private const val NO_LEARNING = 0x1000000
         private val NOT_PROSE = setOf(

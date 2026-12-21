@@ -40,6 +40,35 @@ class CorrectorTest {
         assertEquals(true, d.isKnown("om"))
     }
 
+    @Test fun aLoneLetterThatIsNoWordIsTheOneBesideIt() {
+        assertEquals("a", c.correct("s", "is")); assertEquals("A", c.correct("S", NextWords.START))
+        assertEquals("I", c.correct("o", NextWords.START))
+        keeps("a"); keeps("u"); keeps("k"); keeps("b")
+    }
+
+    @Test fun aSlipInAContractionStillGetsItsApostrophe() {
+        fixes("csnt", "can't"); fixes("wpuldnt", "wouldn't"); fixes("dpnt", "don't")
+        // But a slip in a word stays the word: "youe" is "your", not "you'd"; "om" not "I'm".
+        fixes("youe", "your")
+        assertEquals(false, c.correct("om") == "I'm")
+    }
+
+    @Test fun aNameTypedWithoutItsApostropheIsItsPossessive() {
+        fixes("Mandys", "Mandy's"); fixes("mandys", "Mandy's")
+        keeps("dogs")
+    }
+
+    @Test fun runTogetherWordsWithASlipOrThreeWords() {
+        fixes("thatsycks", "that sucks"); fixes("undetluning", "underlining"); fixes("weitd", "weird"); fixes("glsf", "glad")
+        fixes("seeyounsoon", "see you soon"); fixes("idontknow", "I don't know")
+        fixes("imgoingnhome", "I'm going home")
+    }
+
+    @Test fun aRareWordTheWordBeforeDoesNotWantIsASlip() {
+        assertEquals("don't", c.correct("dint", "i"))
+        assertNull(c.correct("dint", "by")); assertNull(c.correct("dint", NextWords.START))
+    }
+
     @Test fun contractions() {
         fixes("dont", "don't"); fixes("cant", "can't"); fixes("wont", "won't"); fixes("im", "I'm")
         fixes("Dont", "Don't"); fixes("youre", "you're"); fixes("didnt", "didn't"); fixes("thats", "that's")

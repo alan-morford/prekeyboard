@@ -31,6 +31,8 @@ class Composer(private val field: Field, private val clock: () -> Long) {
         fun after(n: Int): CharSequence = ""
         fun delete(n: Int)
         fun commit(s: String)
+        /** Autocorrect's [fixed] for [typed], then [after]: the field may mark it as a correction. */
+        fun commitCorrected(fixed: String, typed: String, after: String) = commit(fixed + after)
         fun batch(block: () -> Unit) = block()
     }
 
@@ -101,7 +103,15 @@ class Composer(private val field: Field, private val clock: () -> Long) {
         return field.before(t.length).toString() == t
     }
 
-    fun reset() { emoteFace = null; emote = null; last = null; swiped = null; autoTail = null; spaceTail = null; lastSpaceAt = Long.MIN_VALUE / 2 }
+    /**
+     * The last thing typed, while the cursor hasn't been taken elsewhere: what punctuation
+     * follows, when the field is slow to show it. Typing fast in an app that reports its text
+     * late (Chrome keeps a copy it updates afterwards), the field still showed "1." when the
+     * period after "1.4" was typed, and the period got a space: "1.4. 5".
+     */
+    private var lastTyped: String? = null
+
+    fun reset() { lastTyped = null; emoteFace = null; emote = null; last = null; swiped = null; autoTail = null; spaceTail = null; lastSpaceAt = Long.MIN_VALUE / 2 }
 
     /** Something typed on the keyboard. */
     fun type(text: String, rules: Rules) {
@@ -143,7 +153,7 @@ class Composer(private val field: Field, private val clock: () -> Long) {
             if (snap) field.delete(1)
             if (isSeparator(text) && rules.autocorrect) {
                 val fix = correctWord(text)
-                if (fix != null) { field.delete(fix.typed.length); field.commit(fix.fixed + text); last = fix; fixed = fix }
+                if (fix != null) { field.delete(fix.typed.length); field.commitCorrected(fix.fixed, fix.typed, text); last = fix; fixed = fix }
                 else field.commit(text)
             } else field.commit(text)
             if (text.length == 1 && text[0] in SENTENCE && rules.prose && wantsSpace(text[0])) {
@@ -164,6 +174,7 @@ class Composer(private val field: Field, private val clock: () -> Long) {
             }
         }
         fixed?.let { onCorrected(it.typed, it.fixed, after) }
+        lastTyped = text
         if (text == " ") markSpace()
         lastSpaceAt = if (text == " ") clock() else Long.MIN_VALUE / 2
     }
@@ -175,6 +186,8 @@ class Composer(private val field: Field, private val clock: () -> Long) {
      * follows the cursor.
      */
     private fun wantsSpace(p: Char): Boolean {
+        // Typed straight after a digit, whatever the field shows yet.
+        lastTyped?.lastOrNull()?.let { if (it.isDigit()) return false }
         val b = field.before(MAX_WORD + 2).toString()
         if (b.length < 2) return false
         val prev = b[b.length - 2]
@@ -198,7 +211,7 @@ class Composer(private val field: Field, private val clock: () -> Long) {
         autoTail = null
         if (!rules.autocorrect) return
         val fix = correctWord("") ?: return
-        field.batch { field.delete(fix.typed.length); field.commit(fix.fixed) }
+        field.batch { field.delete(fix.typed.length); field.commitCorrected(fix.fixed, fix.typed, "") }
         onCorrected(fix.typed, fix.fixed, 0)
     }
 
@@ -233,7 +246,7 @@ class Composer(private val field: Field, private val clock: () -> Long) {
     }
 
     /** Anything else that moves on from the last correction (the cursor moved, say). */
-    fun forget() { emoteFace = null; emote = null; last = null; swiped = null; autoTail = null; spaceTail = null }
+    fun forget() { lastTyped = null; emoteFace = null; emote = null; last = null; swiped = null; autoTail = null; spaceTail = null }
 
     /** The swiped word is still the last thing typed (with its space, if that is still there). */
     fun swipedIsLast(): Boolean {
@@ -261,7 +274,7 @@ class Composer(private val field: Field, private val clock: () -> Long) {
         var fixed: Correction? = null
         field.batch {
             if (swipedSpace && rules.autocorrect) correctWord(" ")?.let { fix ->
-                field.delete(fix.typed.length); field.commit(fix.fixed); fixed = fix
+                field.delete(fix.typed.length); field.commitCorrected(fix.fixed, fix.typed, ""); fixed = fix
             }
             field.commit((if (swipedSpace) " " else "") + word + " ")
         }

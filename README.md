@@ -52,8 +52,8 @@ TouchPad keyboard. It shares no code with either.
   `bell`, `bill`, `bull`); tap one and it takes the word's place. (A word autocorrect
   changed switches back to what you typed instead; see Autocorrect.)
 - **Autocorrect** for typos, for contractions (`dont` → `don't`) and for words run together
-  (`theynare` → `they are`), each change marked with an orange dashed underline and a light
-  buzz. Tap the underlined word to switch between what you typed and the correction (and,
+  (`theynare` → `they are`), each change marked with the app's own correction underline and
+  a light buzz. Tap the corrected word to switch between what you typed and the correction (and,
   showing what you typed, hold it to add that to your dictionary); backspacing into it puts
   back what you typed first
 - **Vibrate on keys** (light, firmer or strong) and **Sound on keys**, if you like: a tap or a
@@ -231,12 +231,16 @@ the keyboard on screen.
   where the word before all but settles it: `I think ill` becomes `I think I'll`, while
   `was ill`, `of its` and a sentence starting `Well` or `Were` stay as typed. Two words
   whose space was missed, or hit as the C, V, B or N just above it, come apart: `theyare`
-  and `theynare` both become `they are`. A likely slip beats a commoner word (`trest` is
+  and `theynare` both become `they are`; one of the words may have a slip of its own
+  (`thatsycks` is `that sucks`), and three can run together (`idontknow` is `I don't
+  know`). A slip in a contraction still gets its apostrophe (`csnt` is `can't`), a name's
+  `s` gets one too (`Mandys` is `Mandy's`), and a lone letter that is no word becomes the
+  one beside it (`s` is `a`). A likely slip beats a commoner word (`trest` is
   `treat`, not `rest`), and the first letter counts most, as on webOS. Backspace straight after a correction puts back what
-  you typed, without adding it to your dictionary. A corrected word gets an orange dashed
-  underline and the phone buzzes lightly, so you can see what changed; the line stays while
-  the word does, until you leave the field, and moves with the field as it or its text
-  scrolls. While it's there:
+  you typed, without adding it to your dictionary. A corrected word goes in marked as a
+  correction (Android's auto-correction span), so an app that knows the mark underlines it
+  in its own colour, and the phone buzzes lightly; Chrome and web views show no line. Until
+  you leave the field:
   - **Tap the word** to switch it back to what you typed; tap again for the correction, as
     often as you like. The cursor goes to the start of the next word.
   - **Hold the word** while it shows what you typed (tap it back first), as you would to select
@@ -288,15 +292,6 @@ single slip rules a word out: half the distance is point for point, half lined u
 (dynamic time warping), and letters the path misses, sharp turns away from the word's letters
 and a path much longer than the word's each cost a little. The weights were tuned on simulated
 quick swipes over the 400 commonest words (`SwipeBenchTest`).
-
-The orange underline is drawn the way LunaKeyboard (in
-[Lunacy](https://github.com/webOSArchive/Lunacy)) draws webOS's dotted line: a keyboard can't
-draw inside another app's field, so its transparent window reaches up over the app, and the
-corrected word is made the composing text for a moment so the field says where it is. That
-place is kept in the field's own coordinates, and the line goes wherever the field says those
-are on screen now, through scrolling and moving. Nothing is guessed from the cursor, and the
-words aren't asked for again: both put lines a line off when text wrapped. An edit before an
-underlined word drops its line rather than leave it in the wrong place.
 
 ## Installing
 
